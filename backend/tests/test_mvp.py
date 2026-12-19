@@ -16,6 +16,7 @@ from backend.services.food_safety import check_food_safety
 from backend.services.ngo_matching import find_matching_ngos, haversine_km, load_ngos
 from backend.services.storage import ImageStorageError, LocalImageStorage, S3ImageStorage
 from backend.services.geocoding import AddressNotFound, clear_geocoding_cache, resolve_address
+from backend.services.notifications import SNSNotificationService
 import backend.services.storage as storage_module
 from backend.services.donation_repository import donation_repository
 import backend.routes.rescue as rescue_routes
@@ -182,6 +183,58 @@ def test_state_machine_duplicate_accept_claim_and_delivery(client):
     assert client.post(f"/api/rescue/donations/{donation_id}/status", json={"actor_name": "Demo Volunteer", "target_status": "PICKED_UP"}).status_code == 409
     stats = client.get("/api/rescue/dashboard/stats").json()
     assert stats["completed_deliveries"] == 1 and stats["estimated_meals_rescued"] == 10
+
+
+def test_all_successful_donation_transitions_publish_one_event(client, monkeypatch):
+    publisher = Mock()
+    monkeypatch.setattr(rescue_routes, "notification_service", publisher)
+    donation = create_open_donation(client)
+    donation_id = donation["id"]
+    assert publisher.publish_event.call_args.kwargs["event_type"] == "DONATION_CONFIRMED"
+
+    accept_body = {"ngo_id": donation["matched_ngo"]["ngo_id"], "actor_name": "Demo NGO"}
+    accept_url = f"/api/rescue/donations/{donation_id}/accept"
+    assert client.post(accept_url, json=accept_body).status_code == 200
+    assert client.post(accept_url, json=accept_body).status_code == 409
+    claim_url = f"/api/rescue/donations/{donation_id}/claim"
+    claim_body = {"actor_name": "Demo Volunteer", "actor_contact": "private@example.invalid"}
+    assert client.post(claim_url, json=claim_body).status_code == 200
+    assert client.post(claim_url, json=claim_body).status_code == 409
+    status_url = f"/api/rescue/donations/{donation_id}/status"
+    picked = {"actor_name": "Demo Volunteer", "target_status": "PICKED_UP"}
+    delivered = {"actor_name": "Demo Volunteer", "target_status": "DELIVERED"}
+    assert client.post(status_url, json=picked).status_code == 200
+    assert client.post(status_url, json=picked).status_code == 409
+    assert client.post(status_url, json=delivered).status_code == 200
+    assert client.post(status_url, json=delivered).status_code == 409
+
+    calls = publisher.publish_event.call_args_list
+    assert [call.kwargs["event_type"] for call in calls] == [
+        "DONATION_CONFIRMED", "NGO_ACCEPTED_DONATION", "VOLUNTEER_CLAIMED_PICKUP", "FOOD_PICKED_UP", "FOOD_DELIVERED",
+    ]
+    assert [call.kwargs["current_status"] for call in calls] == ["OPEN", "ACCEPTED", "ACCEPTED", "PICKED_UP", "DELIVERED"]
+    for call in calls:
+        assert set(call.kwargs) == {"event_type", "donation_id", "current_status", "food_category", "timestamp"}
+        assert "donor_contact" not in call.kwargs and "actor_contact" not in call.kwargs
+
+
+def test_sns_failure_does_not_fail_confirmation_or_ngo_acceptance(client, monkeypatch):
+    sns = Mock()
+    sns.publish.side_effect = ClientError(
+        {"Error": {"Code": "AuthorizationError", "Message": "not authorized"}}, "Publish",
+    )
+    monkeypatch.setattr(rescue_routes, "notification_service", SNSNotificationService(
+        enabled=True, topic_arn="arn:aws:sns:us-east-1:123456789012:demo", client=sns,
+    ))
+    donation = create_open_donation(client)
+    assert donation["status"] == "OPEN"
+    accepted = client.post(
+        f"/api/rescue/donations/{donation['id']}/accept",
+        json={"ngo_id": donation["matched_ngo"]["ngo_id"], "actor_name": "Demo NGO"},
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["status"] == "ACCEPTED"
+    assert sns.publish.call_count == 2
 
 
 def test_dashboard_uses_saved_database_records(client):

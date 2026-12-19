@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     database_provider: str = "sqlite"
     dynamodb_donations_table: str = "Donations"
     dynamodb_ngos_table: str = "NGOs"
+    sns_enabled: bool = False
+    sns_topic_arn: str = ""
     s3_bucket_name: str = ""
     storage_provider: str = "local"
     geocoding_url: str = "https://nominatim.openstreetmap.org/search"

@@ -52,6 +52,7 @@ backend/
   routes/rescue.py               Analysis, donations, actions, dashboard APIs
   services/
     geocoding.py                 Cached, rate-limited Nominatim lookup
+    notifications.py             Optional SNS event publisher
     bedrock_service.py           Bedrock Converse implementation
     database.py                  SQLite connection/schema setup
     dispatcher.py                Workflow orchestration
@@ -121,6 +122,8 @@ Copy `backend/.env.example` to `backend/.env` for a new checkout. If `backend/.e
 | `DATABASE_PROVIDER` | `sqlite` | `sqlite` or `dynamodb`; DynamoDB errors stop requests and never fall back to SQLite. |
 | `DYNAMODB_DONATIONS_TABLE` | `Donations` | Donation table name when DynamoDB is selected. |
 | `DYNAMODB_NGOS_TABLE` | `NGOs` | NGO table name when DynamoDB is selected. |
+| `SNS_ENABLED` | `false` | Set to `true` to publish state transition events to SNS. |
+| `SNS_TOPIC_ARN` | empty | SNS topic ARN; required when SNS notifications are enabled. |
 | `STORAGE_PROVIDER` | `local` | `local` or `s3`. |
 | `GEOCODING_URL` | `https://nominatim.openstreetmap.org/search` | Geocoding service endpoint; configurable so the app can switch providers if needed. |
 | `S3_BUCKET_NAME` | empty | Required for S3 mode. Example: `festive-food-rescue-images-510896226837-us-east-1-an`. |
@@ -173,6 +176,32 @@ backend/.venv/Scripts/python.exe -m uvicorn backend.main:app --reload
 ```
 
 Donations uses `donation_id` as its primary key, `record-type-created-index` for paginated dashboard listing, and `ngo-capacity-status-index` for active NGO capacity reservations. NGOs uses `ngo_id` as its primary key and `record-type-ngo-index` to list the catalog without a table scan. Donation creation and NGO capacity reservation, and capacity release on terminal states, use DynamoDB transactions and conditional writes.
+
+### SNS event notifications
+
+SNS is disabled by default and is optional for local runs. Create a topic with the configured AWS profile:
+
+```powershell
+aws sns create-topic --name festive-food-rescue-events --region us-east-1 --profile festive-food-rescue
+```
+
+Copy the returned `TopicArn` into `SNS_TOPIC_ARN` in `backend/.env`, then set `SNS_ENABLED=true`. To use an email subscription for testing, subscribe an inbox you control:
+
+```powershell
+$topicArn = "arn:aws:sns:us-east-1:123456789012:festive-food-rescue-events" # use the ARN returned by create-topic
+$testInbox = "you@example.com"
+aws sns subscribe --topic-arn $topicArn --protocol email --notification-endpoint $testInbox --region us-east-1 --profile festive-food-rescue
+```
+
+Open the AWS confirmation email and confirm the subscription before expecting email delivery. Topic messages are broadcast event notices, **not donor-specific messages**; they contain only event type, donation ID, current status, food category, and timestamp. Do not add donor name, contact details, or pickup address to this topic. The application identity needs only `sns:Publish` scoped to the configured topic ARN. Topic creation and subscription management can be performed by an administrator and do not need to be granted to the application. Set `SNS_ENABLED=false` to disable publishing.
+
+Run SNS tests with the backend suite:
+
+```powershell
+backend/.venv/Scripts/python.exe -m pytest backend/tests -q
+```
+
+SNS tests use mocked Boto3 calls; they do not contact AWS or verify real subscription delivery. Publishing errors are logged and do not undo a committed donation transition.
 
 ### AWS CLI profile and S3 setup
 
@@ -233,8 +262,8 @@ FDA guidance: [Serving Up Safe Buffets](https://www.fda.gov/food/buy-store-serve
 
 ## Current implementation status
 
-The local donor-to-delivery workflow is implemented with mock analysis by default, optional Bedrock provider, SQLite by default with optional DynamoDB persistence, selectable local or S3 image storage, address geocoding, seeded matching data, and a data-backed dashboard. Backend tests include mocked S3, geocoding, and DynamoDB calls and do not access AWS or call Nominatim. Real DynamoDB use requires the configured tables and profile permissions. Real Bedrock access requires AWS-side model enablement and local SDK credentials. No real NGO dispatch, volunteer identity, notification, authentication, or production deployment is included.
+The local donor-to-delivery workflow is implemented with mock analysis by default, optional Bedrock provider, SQLite by default with optional DynamoDB persistence, selectable local or S3 image storage, address geocoding, seeded matching data, a data-backed dashboard, and optional SNS event publishing. Backend tests mock S3, geocoding, DynamoDB, and SNS calls and do not access AWS or call Nominatim. Real DynamoDB and SNS use require the configured resources and profile permissions; live SNS delivery has not been verified. Real Bedrock access requires AWS-side model enablement and local SDK credentials. No real NGO dispatch, volunteer identity, donor-specific email, authentication, or production deployment is included.
 
 ## Future AWS deployment
 
-S3 image storage and a DynamoDB provider are available through adapters. Future work can add SNS notifications, Lambda/API Gateway execution, and Amplify hosting. Configure CORS and model access for deployment, then add authentication, authorization, retention controls, and operational monitoring before handling real donor data.
+S3 image storage, a DynamoDB provider, and SNS event publishing are available through adapters. Future work can add donor-specific delivery through SES or another appropriate channel, Lambda/API Gateway execution, and Amplify hosting. Configure CORS and model access for deployment, then add authentication, authorization, retention controls, and operational monitoring before handling real donor data.

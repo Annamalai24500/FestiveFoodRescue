@@ -19,6 +19,7 @@ from backend.services.donation_repository import donation_repository
 from backend.services.pickup_generator import generate_pickup_brief, new_reference
 from backend.services.storage import ImageStorageError, image_storage
 from backend.services.geocoding import AddressNotFound, GeocodingUnavailable, resolve_address
+from backend.services.notifications import notification_service
 
 router = APIRouter()
 ALLOWED_TYPES = {"image/jpeg", "image/png", "image/webp"}
@@ -74,6 +75,16 @@ def _event(status: str, actor: str, detail: str | None = None) -> dict:
     if detail:
         result["detail"] = detail
     return result
+
+
+def _publish_notification(event_type: str, donation_id: str, status: str, category: str, timestamp: str) -> None:
+    notification_service.publish_event(
+        event_type=event_type,
+        donation_id=donation_id,
+        current_status=status,
+        food_category=category,
+        timestamp=timestamp,
+    )
 
 
 def _record(row) -> DonationRecord:
@@ -149,7 +160,9 @@ async def create_donation(body: DonationCreate) -> DonationRecord:
     except ImageStorageError as exc:
         raise HTTPException(status_code=502, detail="Image storage is temporarily unavailable. Please try again.") from exc
     row = donation_repository.get(donation_id)
-    return _record(row)
+    record = _record(row)
+    _publish_notification("DONATION_CONFIRMED", donation_id, record.status, record.submission.category, now)
+    return record
 
 
 @router.get("/donations", response_model=list[DonationRecord])
@@ -205,9 +218,12 @@ def accept_donation(donation_id: str, body: NGOAction):
         raise HTTPException(status_code=403, detail="Only the recommended NGO can accept this demo request.")
     payload = json.loads(row["payload"])
     payload.setdefault("events", []).append(_event("ACCEPTED", body.actor_name, "Accepted by simulated NGO."))
-    if not donation_repository.replace(donation_id, "OPEN", "ACCEPTED", payload, _now().isoformat()):
+    timestamp = _now().isoformat()
+    if not donation_repository.replace(donation_id, "OPEN", "ACCEPTED", payload, timestamp):
         raise HTTPException(status_code=409, detail="Donation was already accepted or changed.")
-    return _record(donation_repository.get(donation_id))
+    record = _record(donation_repository.get(donation_id))
+    _publish_notification("NGO_ACCEPTED_DONATION", donation_id, record.status, record.submission.category, timestamp)
+    return record
 
 
 @router.post("/donations/{donation_id}/reject", response_model=DonationRecord)
@@ -242,7 +258,9 @@ def claim_donation(donation_id: str, body: ActionRequest):
     timestamp = _now().isoformat()
     if not donation_repository.claim(donation_id, body.actor_name, body.actor_contact, timestamp, payload):
         raise HTTPException(status_code=409, detail="Another volunteer already claimed this pickup.")
-    return _record(donation_repository.get(donation_id))
+    record = _record(donation_repository.get(donation_id))
+    _publish_notification("VOLUNTEER_CLAIMED_PICKUP", donation_id, record.status, record.submission.category, timestamp)
+    return record
 
 
 @router.post("/donations/{donation_id}/status", response_model=DonationRecord)
@@ -264,7 +282,10 @@ def update_status(donation_id: str, body: StatusAction):
     column = "picked_up_at" if body.target_status == "PICKED_UP" else "delivered_at"
     if not donation_repository.replace(donation_id, required, body.target_status, payload, timestamp, **{column: timestamp}):
         raise HTTPException(status_code=409, detail="Donation status changed concurrently.")
-    return _record(donation_repository.get(donation_id))
+    record = _record(donation_repository.get(donation_id))
+    event_type = "FOOD_PICKED_UP" if body.target_status == "PICKED_UP" else "FOOD_DELIVERED"
+    _publish_notification(event_type, donation_id, record.status, record.submission.category, timestamp)
+    return record
 
 
 @router.get("/ngos")
