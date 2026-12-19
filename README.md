@@ -1,0 +1,240 @@
+# Festive Food Rescue
+
+A local-first hackathon MVP for connecting restaurants, caterers, and event hosts with nearby food-support organizations. The donor shares a food photo and handling details, reviews an AI analysis and conservative safety screen, chooses a suitable organization, and confirms a pickup request. Simulated NGO and volunteer actions move the request through pickup and delivery.
+
+All NGO records and volunteer profiles are fictional demo data. The local app does not contact organizations or arrange real pickups.
+
+## Current implementation
+
+- React and Vite donor workflow with image preview, validation, analysis results, safety screen, NGO choice, and explicit request confirmation.
+- FastAPI API with Pydantic request and response validation and interactive OpenAPI docs.
+- One dispatcher orchestration layer calling a configurable food-analysis provider, deterministic safety rules, NGO matcher, and pickup-brief generator.
+- `MockFoodAnalysisProvider` for local runs; every mock result is labeled simulated. `BedrockFoodAnalysisProvider` calls Bedrock Converse when explicitly selected and configured. Bedrock failures are returned as errors and never silently fall back to mock.
+- SQLite (default) or DynamoDB persistence for donations and NGO records; images use a selectable local or private S3 storage adapter.
+- S3 uploads store only the object key in each donation. Image reads go through a backend endpoint that issues a five-minute presigned GET URL; no public ACL or permanent S3 URL is used.
+- Seeded fictional NGO records, address geocoding through OpenStreetMap Nominatim, Haversine distance ranking, category, capacity, hours and radius filtering.
+- Guarded workflow: `OPEN → ACCEPTED → PICKED_UP → DELIVERED`; open requests can instead become `REJECTED` or `EXPIRED`.
+- Dashboard statistics and recent activity derived from the selected database provider.
+
+## Architecture
+
+```text
+React/Vite
+    │ multipart image + donation details
+    ▼
+FastAPI routes ── Pydantic validation
+    │
+    ├── Dispatcher
+    │     ├── Food analysis provider (mock or Bedrock)
+    │     ├── Deterministic safety screening
+    │     ├── NGO matching (JSON seed + Haversine)
+    │     └── Pickup brief generator
+    ├── SQLite or DynamoDB repositories
+    └── Image storage adapter (local files or private S3)
+```
+
+The provider, image-storage, and repository boundaries keep AWS integration replaceable. S3 image storage and optional DynamoDB persistence are supported; SNS, Lambda, API Gateway, and Amplify are not connected, and nothing is deployed to AWS.
+
+## Technology
+
+- Frontend: React 18, Vite, JavaScript, CSS, Lucide React.
+- Backend: Python, FastAPI, Pydantic, Boto3.
+- Local persistence: SQLite and either files under `backend/uploads/` or private S3 objects.
+- NGO seed: `backend/data/ngos.json`.
+
+## Repository layout
+
+```text
+backend/
+  data/ngos.json                 Fictional Chennai demo organizations
+  main.py                        FastAPI application, CORS, upload serving
+  models/schemas.py              Validated API models
+  routes/rescue.py               Analysis, donations, actions, dashboard APIs
+  services/
+    geocoding.py                 Cached, rate-limited Nominatim lookup
+    bedrock_service.py           Bedrock Converse implementation
+    database.py                  SQLite connection/schema setup
+    dispatcher.py                Workflow orchestration
+    donation_repository.py       SQLite persistence adapter and provider selector
+    dynamodb_repository.py       DynamoDB donation and NGO adapters
+    food_analysis_provider.py    Mock/Bedrock provider interface
+    food_safety.py               Deterministic screening
+    ngo_matching.py              Capacity/radius/category/hour matching
+    pickup_generator.py          Pickup brief and references
+    storage.py                   Local and S3 image storage adapters
+  tests/test_mvp.py              Backend workflow and rule tests
+  requirements.txt
+  requirements-dev.txt
+frontend/
+  src/App.jsx                    Donor flow and operational dashboard
+  src/services/api.js            Frontend API client
+  src/styles.css                 Existing visual system
+  src/workflow.css               Dashboard/workflow styling
+```
+
+## Run locally
+
+Requires Python 3.10+ and Node.js 20+.
+
+### Backend
+
+From the repository root in PowerShell:
+
+```powershell
+py -m venv backend/.venv
+backend/.venv/Scripts/python.exe -m pip install -r backend/requirements-dev.txt
+Copy-Item backend/.env.example backend/.env
+backend/.venv/Scripts/python.exe -m uvicorn backend.main:app --reload
+```
+
+The health check is `http://localhost:8000/api/health`; interactive API documentation is `http://localhost:8000/docs`.
+
+### Frontend
+
+In a second terminal:
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+If the API is not at `http://localhost:8000`, copy `frontend/.env.example` to `frontend/.env.local` and update `VITE_API_BASE_URL` before starting Vite.
+
+Open the Vite URL printed in the terminal (normally `http://localhost:5173`). Build the frontend with `npm run build` from `frontend/`.
+
+Run backend tests from the repository root:
+
+```powershell
+backend/.venv/Scripts/python.exe -m pytest backend/tests -q
+```
+
+## Environment variables
+
+Copy `backend/.env.example` to `backend/.env` for a new checkout. If `backend/.env` already exists, add or update the storage variables below rather than overwriting local settings. The default `STORAGE_PROVIDER=local` needs no AWS credentials.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `FOOD_AI_PROVIDER` | `mock` | `mock` or `bedrock`; invalid values return an error. |
+| `AWS_REGION` | `us-east-1` | AWS region for Bedrock and S3. |
+| `AWS_PROFILE` | `festive-food-rescue` | AWS CLI profile Boto3 uses for S3, DynamoDB, or Bedrock when selected. |
+| `DATABASE_PROVIDER` | `sqlite` | `sqlite` or `dynamodb`; DynamoDB errors stop requests and never fall back to SQLite. |
+| `DYNAMODB_DONATIONS_TABLE` | `Donations` | Donation table name when DynamoDB is selected. |
+| `DYNAMODB_NGOS_TABLE` | `NGOs` | NGO table name when DynamoDB is selected. |
+| `STORAGE_PROVIDER` | `local` | `local` or `s3`. |
+| `GEOCODING_URL` | `https://nominatim.openstreetmap.org/search` | Geocoding service endpoint; configurable so the app can switch providers if needed. |
+| `S3_BUCKET_NAME` | empty | Required for S3 mode. Example: `festive-food-rescue-images-510896226837-us-east-1-an`. |
+| `BEDROCK_MODEL_ID` | empty | Required when provider is `bedrock`; use a model enabled for the AWS account and region. |
+| `FRONTEND_ORIGIN` | `http://localhost:5173` | Allowed browser origin for CORS. |
+| `MAX_IMAGE_SIZE_MB` | `10` | Upload limit. |
+| `VITE_API_BASE_URL` | `http://localhost:8000` | Optional frontend API base URL, set in `frontend/.env.local`. |
+
+AWS credentials are read only through the AWS SDK credential provider chain. Do not put credentials in `.env`, frontend files, or source control. With `FOOD_AI_PROVIDER=bedrock`, missing model access or request errors are surfaced to the donor; the app does not fall back to mock mode.
+
+### DynamoDB setup
+
+SQLite remains the default and needs no AWS access. To use DynamoDB, configure the AWS CLI profile (or use the existing `festive-food-rescue` profile), create the two tables from the included schemas, and grant the profile the permissions below. The app seeds the fictional NGO catalog on startup using conditional writes and does not overwrite existing NGO data.
+
+```powershell
+aws dynamodb create-table --cli-input-json file://backend/infra/dynamodb-donations-table.json --region us-east-1 --profile festive-food-rescue
+aws dynamodb create-table --cli-input-json file://backend/infra/dynamodb-ngos-table.json --region us-east-1 --profile festive-food-rescue
+aws dynamodb wait table-exists --table-name Donations --region us-east-1 --profile festive-food-rescue
+aws dynamodb wait table-exists --table-name NGOs --region us-east-1 --profile festive-food-rescue
+aws dynamodb describe-table --table-name Donations --region us-east-1 --profile festive-food-rescue --query "Table.GlobalSecondaryIndexes[].IndexStatus"
+aws dynamodb describe-table --table-name NGOs --region us-east-1 --profile festive-food-rescue --query "Table.GlobalSecondaryIndexes[].IndexStatus"
+```
+
+Confirm each listed index reports `ACTIVE` before starting the backend.
+
+Set in `backend/.env` and restart FastAPI:
+
+```env
+DATABASE_PROVIDER=dynamodb
+AWS_REGION=us-east-1
+AWS_PROFILE=festive-food-rescue
+DYNAMODB_DONATIONS_TABLE=Donations
+DYNAMODB_NGOS_TABLE=NGOs
+```
+
+To continue using local SQLite, set `DATABASE_PROVIDER=sqlite`. DynamoDB mode never falls back to SQLite. The runtime does not create tables. The IAM profile needs `dynamodb:DescribeTable`, `GetItem`, `PutItem`, `UpdateItem`, `Query`, and `TransactWriteItems` on the Donations and NGOs tables. Query access also needs the index ARNs `arn:aws:dynamodb:us-east-1:<ACCOUNT_ID>:table/Donations/index/*` and `arn:aws:dynamodb:us-east-1:<ACCOUNT_ID>:table/NGOs/index/*`. Replace `<ACCOUNT_ID>` with your AWS account ID and scope the policy to those resources. Do not add public table policies.
+
+Run either mode from the repository root in PowerShell:
+
+```powershell
+# SQLite local mode
+$env:DATABASE_PROVIDER = "sqlite"
+backend/.venv/Scripts/python.exe -m uvicorn backend.main:app --reload
+
+# DynamoDB mode (after creating the tables and configuring the profile)
+$env:DATABASE_PROVIDER = "dynamodb"
+$env:AWS_REGION = "us-east-1"
+$env:AWS_PROFILE = "festive-food-rescue"
+backend/.venv/Scripts/python.exe -m uvicorn backend.main:app --reload
+```
+
+Donations uses `donation_id` as its primary key, `record-type-created-index` for paginated dashboard listing, and `ngo-capacity-status-index` for active NGO capacity reservations. NGOs uses `ngo_id` as its primary key and `record-type-ngo-index` to list the catalog without a table scan. Donation creation and NGO capacity reservation, and capacity release on terminal states, use DynamoDB transactions and conditional writes.
+
+### AWS CLI profile and S3 setup
+
+Configure the named CLI profile once (or use your existing profile):
+
+```powershell
+aws configure --profile festive-food-rescue
+aws sts get-caller-identity --profile festive-food-rescue --region us-east-1
+```
+
+Set these values in `backend/.env` to use the supplied bucket:
+
+```env
+STORAGE_PROVIDER=s3
+AWS_REGION=us-east-1
+AWS_PROFILE=festive-food-rescue
+S3_BUCKET_NAME=festive-food-rescue-images-510896226837-us-east-1-an
+```
+
+The profile needs `s3:PutObject` and `s3:GetObject` for `arn:aws:s3:::festive-food-rescue-images-510896226837-us-east-1-an/donations/*`. Keep S3 Block Public Access enabled; the app does not set an ACL. Restart FastAPI after editing `.env`. Use `STORAGE_PROVIDER=local` to switch back; local images remain under `backend/uploads/`.
+
+`GET /api/rescue/donations/{id}/image` redirects to local image serving or a presigned S3 GET URL that expires after five minutes. S3 image failures return a 502 response, and the dashboard can still load donation records if image signing is unavailable. Presigned URL access requires object read permission; see the [Boto3 presigned URL guide](https://docs.aws.amazon.com/boto3/latest/guide/s3-presigned-urls.html).
+
+## Demo data and matching
+
+The seven fictional organizations in `backend/data/ngos.json` use approximate Chennai coordinates, fictional `.invalid` contact addresses, sample capacity, food categories, daily opening windows, and pickup radii. The Saidapet entry is specifically seeded for local workflow demonstrations; none of the organizations are real. The donor enters an address, and the backend resolves coordinates with Nominatim before both preview matching and donation confirmation. Missing or unresolvable addresses return an error and never use default coordinates. Successful lookups are cached in process memory. Requests are user-triggered and spaced at least one second apart, with a descriptive User-Agent. Nominatim is a limited public service; see its [usage policy](https://operations.osmfoundation.org/policies/nominatim/). The UI attributes address lookup to OpenStreetMap contributors. Matches are deterministic: inactive, too-distant, category-incompatible, over-capacity, or deadline-infeasible organizations are excluded. Remaining demo matches are ranked by distance, then available capacity. Active open, accepted, and picked-up donations reserve demo capacity. One serving is estimated as 0.4 kg for capacity screening; this is an MVP assumption, not a universal serving size.
+
+The donor chooses a match and submits the request, which creates an `OPEN` record. The recommended demo NGO can accept or decline it. A simulated volunteer can claim an accepted request; only that volunteer can mark it picked up and delivered. SQLite uses conditional writes; DynamoDB uses conditional updates and transactions to prevent duplicate acceptance, duplicate claims, and invalid transitions. Expired open or accepted requests are marked `EXPIRED` when donation lists, detail, dashboard, or actions are read.
+
+Dashboard impact numbers come from stored donation records. Estimated meals count only delivered records and use a rough estimate of 2.5 meals per kg or the supplied serving count; this is not a claim of real food saved.
+
+## Food analysis modes
+
+- **Mock:** uses donor-entered category/name to create a visibly simulated analysis. It does not inspect image pixels. Use it to exercise the local workflow without AWS access.
+- **Bedrock:** sends the actual image and relevant donor-submitted context to the configured multimodal model using the Converse API. Output is parsed and validated as Pydantic data. Predictions remain suggestions for donor confirmation; the photo cannot establish exact quantity, ingredients, allergens, or handling safety.
+
+## Food-safety limitations
+
+The Python screening code is deterministic and independent of the AI provider. It never declares food safe. It can return `ELIGIBLE_FOR_MATCHING`, `NEEDS_REVIEW`, or `NOT_ELIGIBLE`; only the first can proceed to matching, and even that is not a safety certification.
+
+For conservative screening of perishable leftovers, the implementation follows the FDA consumer guidance: refrigerate food left at ordinary room temperature within two hours, shorten that to one hour when ambient temperature is above 90°F (32.2°C), keep cold food at or below 40°F (4.4°C), and hold hot food at or above 140°F (60°C). The screen also rejects refrigerated leftovers reported as older than four days, consistent with the upper end of the FoodSafety.gov general leftover storage chart. Room-temperature reports above the time limit are rejected. Missing or concerning storage temperature/history triggers review when exposure duration is not established; unknown food category or storage method also triggers review. For room-temperature reports, the entered temperature is interpreted as ambient temperature; for refrigerated/hot reports, it is the reported holding temperature. This is donor-reported and not independently measured. Continuous handling history is donor-reported. Local requirements and food types may require stricter rules.
+
+FDA guidance: [Serving Up Safe Buffets](https://www.fda.gov/food/buy-store-serve-safe-food/serving-safe-buffets) and [Handling Food Safely While Eating Outdoors](https://www.fda.gov/food/buy-store-serve-safe-food/handling-food-safely-while-eating-outdoors). Refrigerated leftover limits: [FoodSafety.gov Cold Food Storage Chart](https://www.foodsafety.gov/food-safety-charts/cold-food-storage-charts).
+
+## API
+
+- `GET /api/health`
+- `POST /api/rescue/analyze` — multipart `image` and `submission_json`; returns analysis, safety screen, ranked matches, and draft brief.
+- `POST /api/rescue/donations` — validates and stores donor-confirmed submission, image, and selected NGO; creates `OPEN` request.
+- `GET /api/rescue/donations` and `GET /api/rescue/donations/{id}`
+- `GET /api/rescue/donations/{id}/image` returns a local image or a short-lived presigned S3 redirect.
+- `GET /api/rescue/donations/{id}/matches`
+- `POST /api/rescue/donations/{id}/accept` and `/reject`
+- `POST /api/rescue/donations/{id}/claim`
+- `POST /api/rescue/donations/{id}/status` — `PICKED_UP` or `DELIVERED`.
+- `GET /api/rescue/ngos`
+- `GET /api/rescue/dashboard/stats`
+
+## Current implementation status
+
+The local donor-to-delivery workflow is implemented with mock analysis by default, optional Bedrock provider, SQLite by default with optional DynamoDB persistence, selectable local or S3 image storage, address geocoding, seeded matching data, and a data-backed dashboard. Backend tests include mocked S3, geocoding, and DynamoDB calls and do not access AWS or call Nominatim. Real DynamoDB use requires the configured tables and profile permissions. Real Bedrock access requires AWS-side model enablement and local SDK credentials. No real NGO dispatch, volunteer identity, notification, authentication, or production deployment is included.
+
+## Future AWS deployment
+
+S3 image storage and a DynamoDB provider are available through adapters. Future work can add SNS notifications, Lambda/API Gateway execution, and Amplify hosting. Configure CORS and model access for deployment, then add authentication, authorization, retention controls, and operational monitoring before handling real donor data.

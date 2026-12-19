@@ -1,0 +1,32 @@
+{
+  "TableName": "Donations",
+  "AttributeDefinitions": [
+    { "AttributeName": "donation_id", "AttributeType": "S" },
+    { "AttributeName": "record_type", "AttributeType": "S" },
+    { "AttributeName": "created_at_index", "AttributeType": "S" },
+    { "AttributeName": "ngo_id", "AttributeType": "S" },
+    { "AttributeName": "capacity_status", "AttributeType": "S" }
+  ],
+  "KeySchema": [
+    { "AttributeName": "donation_id", "KeyType": "HASH" }
+  ],
+  "GlobalSecondaryIndexes": [
+    {
+      "IndexName": "record-type-created-index",
+      "KeySchema": [
+        { "AttributeName": "record_type", "KeyType": "HASH" },
+        { "AttributeName": "created_at_index", "KeyType": "RANGE" }
+      ],
+      "Projection": { "ProjectionType": "ALL" }
+    },
+    {
+      "IndexName": "ngo-capacity-status-index",
+      "KeySchema": [
+        { "AttributeName": "ngo_id", "KeyType": "HASH" },
+        { "AttributeName": "capacity_status", "KeyType": "RANGE" }
+      ],
+      "Projection": { "ProjectionType": "ALL" }
+    }
+  ],
+  "BillingMode": "PAY_PER_REQUEST"
+}

@@ -1,0 +1,21 @@
+{
+  "TableName": "NGOs",
+  "AttributeDefinitions": [
+    { "AttributeName": "ngo_id", "AttributeType": "S" },
+    { "AttributeName": "record_type", "AttributeType": "S" }
+  ],
+  "KeySchema": [
+    { "AttributeName": "ngo_id", "KeyType": "HASH" }
+  ],
+  "GlobalSecondaryIndexes": [
+    {
+      "IndexName": "record-type-ngo-index",
+      "KeySchema": [
+        { "AttributeName": "record_type", "KeyType": "HASH" },
+        { "AttributeName": "ngo_id", "KeyType": "RANGE" }
+      ],
+      "Projection": { "ProjectionType": "ALL" }
+    }
+  ],
+  "BillingMode": "PAY_PER_REQUEST"
+}
