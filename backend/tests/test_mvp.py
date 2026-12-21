@@ -14,6 +14,7 @@ from backend.models.schemas import DonorSubmission
 from backend.services import database
 from backend.services.food_safety import check_food_safety
 from backend.services.ngo_matching import find_matching_ngos, haversine_km, load_ngos
+import backend.services.ngo_matching as ngo_matching
 from backend.services.storage import ImageStorageError, LocalImageStorage, S3ImageStorage
 from backend.services.geocoding import AddressNotFound, clear_geocoding_cache, resolve_address
 from backend.services.notifications import SNSNotificationService
@@ -152,6 +153,26 @@ def test_seeded_data_and_haversine_matching_filters(tmp_path, monkeypatch):
     assert find_matching_ngos(over_capacity) == []
     closed = donor.model_copy(update={"pickup_deadline": datetime.now().astimezone().replace(hour=5, minute=0, second=0, microsecond=0) + timedelta(days=1)})
     assert find_matching_ngos(closed) == []
+
+
+def test_koramangala_demo_ngo_matches_bengaluru_pickup(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "bengaluru.sqlite3")
+    database.initialize()
+    monkeypatch.setattr(ngo_matching.settings, "database_provider", "sqlite")
+    monkeypatch.setattr(donation_repository, "capacity_reservations", lambda _ngo_id: [])
+    donor = DonorSubmission.model_validate(submission(
+        category="non_vegetarian",
+        quantity=1,
+        pickup_location={
+            "address": "Koramangala, Bengaluru, Karnataka, India",
+            "latitude": 12.9357366,
+            "longitude": 77.624081,
+        },
+    ))
+    matches = find_matching_ngos(donor)
+    assert matches
+    assert matches[0].ngo_id == "ngo-koramangala"
+    assert matches[0].distance_km == 0
 
 
 def create_open_donation(client):

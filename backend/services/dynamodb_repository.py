@@ -34,6 +34,12 @@ def _number(value):
     return value
 
 
+def _donation_row(item: dict) -> dict:
+    row = _number(item)
+    row.setdefault("id", row["donation_id"])
+    return row
+
+
 def _ddb_item(value):
     if isinstance(value, float):
         return Decimal(str(value))
@@ -65,7 +71,7 @@ class DynamoDBDonationRepository:
 
     def get(self, donation_id: str):
         response = self.table.get_item(Key={"donation_id": donation_id}, ConsistentRead=True)
-        return _number(response["Item"]) if "Item" in response else None
+        return _donation_row(response["Item"]) if "Item" in response else None
 
     def list_records(self):
         rows = []
@@ -76,7 +82,7 @@ class DynamoDBDonationRepository:
         }
         while True:
             response = self.table.query(**request)
-            rows.extend(_number(item) for item in response.get("Items", []))
+            rows.extend(_donation_row(item) for item in response.get("Items", []))
             if "LastEvaluatedKey" not in response:
                 return rows
             request["ExclusiveStartKey"] = response["LastEvaluatedKey"]

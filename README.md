@@ -9,7 +9,7 @@ All NGO records and volunteer profiles are fictional demo data. The local app do
 - React and Vite donor workflow with image preview, validation, analysis results, safety screen, NGO choice, and explicit request confirmation.
 - FastAPI API with Pydantic request and response validation and interactive OpenAPI docs.
 - One dispatcher orchestration layer calling a configurable food-analysis provider, deterministic safety rules, NGO matcher, and pickup-brief generator.
-- `MockFoodAnalysisProvider` for local runs; every mock result is labeled simulated. `BedrockFoodAnalysisProvider` calls Bedrock Converse when explicitly selected and configured. Bedrock failures are returned as errors and never silently fall back to mock.
+- `MockFoodAnalysisProvider` for local runs; every mock result is labeled simulated. `HuggingFaceFoodAnalysisProvider` sends images to hosted Qwen2.5-VL Inference Providers. `BedrockFoodAnalysisProvider` calls Bedrock Converse when explicitly selected and configured. Provider failures are returned as errors and never silently fall back to mock.
 - SQLite (default) or DynamoDB persistence for donations and NGO records; images use a selectable local or private S3 storage adapter.
 - S3 uploads store only the object key in each donation. Image reads go through a backend endpoint that issues a five-minute presigned GET URL; no public ACL or permanent S3 URL is used.
 - Seeded fictional NGO records, address geocoding through OpenStreetMap Nominatim, Haversine distance ranking, category, capacity, hours and radius filtering.
@@ -25,7 +25,7 @@ React/Vite
 FastAPI routes ── Pydantic validation
     │
     ├── Dispatcher
-    │     ├── Food analysis provider (mock or Bedrock)
+    │     ├── Food analysis provider (mock, Hugging Face Qwen, or Bedrock)
     │     ├── Deterministic safety screening
     │     ├── NGO matching (JSON seed + Haversine)
     │     └── Pickup brief generator
@@ -46,7 +46,7 @@ The provider, image-storage, and repository boundaries keep AWS integration repl
 
 ```text
 backend/
-  data/ngos.json                 Fictional Chennai demo organizations
+  data/ngos.json                 Fictional Chennai and Bengaluru demo organizations
   main.py                        FastAPI application, CORS, upload serving
   models/schemas.py              Validated API models
   routes/rescue.py               Analysis, donations, actions, dashboard APIs
@@ -54,6 +54,7 @@ backend/
     geocoding.py                 Cached, rate-limited Nominatim lookup
     notifications.py             Optional SNS event publisher
     bedrock_service.py           Bedrock Converse implementation
+    huggingface_service.py       Hugging Face hosted Qwen vision model implementation
     database.py                  SQLite connection/schema setup
     dispatcher.py                Workflow orchestration
     donation_repository.py       SQLite persistence adapter and provider selector
@@ -116,9 +117,10 @@ Copy `backend/.env.example` to `backend/.env` for a new checkout. If `backend/.e
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `FOOD_AI_PROVIDER` | `mock` | `mock` or `bedrock`; invalid values return an error. |
+| `FOOD_AI_PROVIDER` | `mock` | `mock`, `bedrock`, `huggingface`, or `moondream`; invalid values return an error. |
 | `AWS_REGION` | `us-east-1` | AWS region for Bedrock and S3. |
-| `AWS_PROFILE` | `festive-food-rescue` | AWS CLI profile Boto3 uses for S3, DynamoDB, or Bedrock when selected. |
+| `AWS_PROFILE` | `festive-food-rescue` | AWS CLI profile for AWS service calls; a configured Bedrock bearer key takes precedence for Bedrock requests. |
+| `AWS_BEARER_TOKEN_BEDROCK` | empty | Optional short-term Bedrock API key. Boto3 uses it only for Bedrock; it expires with its source AWS session, up to 12 hours. Keep it in ignored `backend/.env`, never in frontend or source control. |
 | `DATABASE_PROVIDER` | `sqlite` | `sqlite` or `dynamodb`; DynamoDB errors stop requests and never fall back to SQLite. |
 | `DYNAMODB_DONATIONS_TABLE` | `Donations` | Donation table name when DynamoDB is selected. |
 | `DYNAMODB_NGOS_TABLE` | `NGOs` | NGO table name when DynamoDB is selected. |
@@ -128,11 +130,47 @@ Copy `backend/.env.example` to `backend/.env` for a new checkout. If `backend/.e
 | `GEOCODING_URL` | `https://nominatim.openstreetmap.org/search` | Geocoding service endpoint; configurable so the app can switch providers if needed. |
 | `S3_BUCKET_NAME` | empty | Required for S3 mode. Example: `festive-food-rescue-images-510896226837-us-east-1-an`. |
 | `BEDROCK_MODEL_ID` | empty | Required when provider is `bedrock`; use a model enabled for the AWS account and region. |
+| `HF_TOKEN` | empty | Hugging Face user access token for Inference Providers; keep it in ignored local `backend/.env`. |
+| `HF_MODEL_ID` | `Qwen/Qwen2.5-VL-3B-Instruct` | Hugging Face model ID for hosted image analysis. |
+| `HF_ROUTER_URL` | `https://router.huggingface.co/v1/chat/completions` | Hugging Face Inference Providers chat endpoint. |
+| `MOONDREAM_API_KEY` | empty | Moondream Cloud API key; keep it in ignored local `backend/.env`, never in frontend or source control. |
+| `MOONDREAM_MODEL_ID` | `moondream3.1-9B-A2B` | Moondream Cloud vision model. |
+| `MOONDREAM_API_URL` | `https://api.moondream.ai/v1/query` | Moondream Cloud query endpoint. |
 | `FRONTEND_ORIGIN` | `http://localhost:5173` | Allowed browser origin for CORS. |
 | `MAX_IMAGE_SIZE_MB` | `10` | Upload limit. |
 | `VITE_API_BASE_URL` | `http://localhost:8000` | Optional frontend API base URL, set in `frontend/.env.local`. |
 
-AWS credentials are read only through the AWS SDK credential provider chain. Do not put credentials in `.env`, frontend files, or source control. With `FOOD_AI_PROVIDER=bedrock`, missing model access or request errors are surfaced to the donor; the app does not fall back to mock mode.
+AWS credentials are read by the AWS SDK. For Bedrock, either use the AWS credential chain (including `AWS_PROFILE`) or set `AWS_BEARER_TOKEN_BEDROCK` to a short-term Bedrock API key in the ignored local `backend/.env`; Boto3 must be version 1.39.0 or newer. Short-term keys inherit the generating identity's permissions and expire with its session, up to 12 hours. Replace the value when it expires. `AWS_PROFILE` remains available to DynamoDB, S3, and SNS. Never put credentials in frontend files or source control. With `FOOD_AI_PROVIDER=bedrock`, missing model access or request errors are surfaced to the donor; the app does not fall back to mock mode.
+
+### Hosted Qwen vision analysis through Hugging Face
+
+This option sends the uploaded photo to Hugging Face Inference Providers, so it does not download model weights to the development computer. It requires an `HF_TOKEN` with inference permission. Hugging Face's current pricing documentation lists no included monthly Inference Provider credits for Free accounts; hosted inference may require purchased credits or a provider allowance. Check the account's current billing page before relying on free usage. [Hugging Face pricing](https://huggingface.co/docs/inference-providers/main/pricing).
+
+Set and save these values in `backend/.env`, then restart FastAPI:
+
+   ```env
+   FOOD_AI_PROVIDER=huggingface
+   HF_TOKEN=<your Hugging Face token>
+   HF_MODEL_ID=Qwen/Qwen2.5-VL-3B-Instruct
+   HF_ROUTER_URL=https://router.huggingface.co/v1/chat/completions
+   ```
+
+The backend sends the submitted image and donor-entered context to Hugging Face's chat-completions router and validates the JSON response with Pydantic. The request can fail if the token lacks inference access, the model has no available provider, or the account has no inference credits. Errors are surfaced; the app does not silently substitute mock results. Image analysis remains uncertain and does not determine food safety. Model details: [Qwen2.5-VL 3B on Hugging Face](https://huggingface.co/Qwen/Qwen2.5-VL-3B-Instruct).
+
+### Hosted Moondream image analysis
+
+Moondream Cloud analyzes the submitted image remotely; it does not download model weights to the development computer. Create an API key in the [Moondream Cloud Console](https://moondream.ai/c/cloud/api-keys) and keep it in the ignored `backend/.env`. The documented Standard plan currently lists $5 of free credits per month, followed by usage-based billing; check the account billing page for current terms. [Moondream quickstart](https://docs.moondream.ai/quickstart/) · [Cloud pricing](https://docs.moondream.ai/pricing/).
+
+Set these values in `backend/.env` and restart FastAPI:
+
+```env
+FOOD_AI_PROVIDER=moondream
+MOONDREAM_API_KEY=<your Moondream Cloud API key>
+MOONDREAM_MODEL_ID=moondream3.1-9B-A2B
+MOONDREAM_API_URL=https://api.moondream.ai/v1/query
+```
+
+The backend sends the image as a base64 data URL to Moondream's query endpoint, asks for structured food observations, and validates the returned object with Pydantic. Provider errors are surfaced and never silently replaced with mock analysis. Moondream image observations do not determine food safety; the deterministic safety screening remains authoritative.
 
 ### DynamoDB setup
 
@@ -227,7 +265,7 @@ The profile needs `s3:PutObject` and `s3:GetObject` for `arn:aws:s3:::festive-fo
 
 ## Demo data and matching
 
-The seven fictional organizations in `backend/data/ngos.json` use approximate Chennai coordinates, fictional `.invalid` contact addresses, sample capacity, food categories, daily opening windows, and pickup radii. The Saidapet entry is specifically seeded for local workflow demonstrations; none of the organizations are real. The donor enters an address, and the backend resolves coordinates with Nominatim before both preview matching and donation confirmation. Missing or unresolvable addresses return an error and never use default coordinates. Successful lookups are cached in process memory. Requests are user-triggered and spaced at least one second apart, with a descriptive User-Agent. Nominatim is a limited public service; see its [usage policy](https://operations.osmfoundation.org/policies/nominatim/). The UI attributes address lookup to OpenStreetMap contributors. Matches are deterministic: inactive, too-distant, category-incompatible, over-capacity, or deadline-infeasible organizations are excluded. Remaining demo matches are ranked by distance, then available capacity. Active open, accepted, and picked-up donations reserve demo capacity. One serving is estimated as 0.4 kg for capacity screening; this is an MVP assumption, not a universal serving size.
+The eight fictional organizations in `backend/data/ngos.json` use approximate Chennai and Bengaluru coordinates, fictional `.invalid` contact addresses, sample capacity, food categories, daily opening windows, and pickup radii. The Saidapet and Koramangala entries are seeded for local workflow demonstrations; none of the organizations are real. The donor enters an address, and the backend resolves coordinates with Nominatim before both preview matching and donation confirmation. Missing or unresolvable addresses return an error and never use default coordinates. Successful lookups are cached in process memory. Requests are user-triggered and spaced at least one second apart, with a descriptive User-Agent. Nominatim is a limited public service; see its [usage policy](https://operations.osmfoundation.org/policies/nominatim/). The UI attributes address lookup to OpenStreetMap contributors. Matches are deterministic: inactive, too-distant, category-incompatible, over-capacity, or deadline-infeasible organizations are excluded. Remaining demo matches are ranked by distance, then available capacity. Active open, accepted, and picked-up donations reserve demo capacity. One serving is estimated as 0.4 kg for capacity screening; this is an MVP assumption, not a universal serving size.
 
 The donor chooses a match and submits the request, which creates an `OPEN` record. The recommended demo NGO can accept or decline it. A simulated volunteer can claim an accepted request; only that volunteer can mark it picked up and delivered. SQLite uses conditional writes; DynamoDB uses conditional updates and transactions to prevent duplicate acceptance, duplicate claims, and invalid transitions. Expired open or accepted requests are marked `EXPIRED` when donation lists, detail, dashboard, or actions are read.
 
@@ -236,6 +274,7 @@ Dashboard impact numbers come from stored donation records. Estimated meals coun
 ## Food analysis modes
 
 - **Mock:** uses donor-entered category/name to create a visibly simulated analysis. It does not inspect image pixels. Use it to exercise the local workflow without AWS access.
+- **Hugging Face:** sends the actual image to hosted Qwen2.5-VL Inference Providers. It avoids local model downloads; availability and cost depend on the account's provider credits and the model's hosted providers.
 - **Bedrock:** sends the actual image and relevant donor-submitted context to the configured multimodal model using the Converse API. Output is parsed and validated as Pydantic data. Predictions remain suggestions for donor confirmation; the photo cannot establish exact quantity, ingredients, allergens, or handling safety.
 
 ## Food-safety limitations
@@ -262,7 +301,7 @@ FDA guidance: [Serving Up Safe Buffets](https://www.fda.gov/food/buy-store-serve
 
 ## Current implementation status
 
-The local donor-to-delivery workflow is implemented with mock analysis by default, optional Bedrock provider, SQLite by default with optional DynamoDB persistence, selectable local or S3 image storage, address geocoding, seeded matching data, a data-backed dashboard, and optional SNS event publishing. Backend tests mock S3, geocoding, DynamoDB, and SNS calls and do not access AWS or call Nominatim. Real DynamoDB and SNS use require the configured resources and profile permissions; live SNS delivery has not been verified. Real Bedrock access requires AWS-side model enablement and local SDK credentials. No real NGO dispatch, volunteer identity, donor-specific email, authentication, or production deployment is included.
+The local donor-to-delivery workflow is implemented with mock analysis by default, optional hosted Hugging Face Qwen or Bedrock providers, SQLite by default with optional DynamoDB persistence, selectable local or S3 image storage, address geocoding, seeded matching data, a data-backed dashboard, and optional SNS event publishing. Backend tests mock S3, geocoding, DynamoDB, and SNS calls and do not access AWS or call Nominatim. Real DynamoDB and SNS use require the configured resources and profile permissions; live SNS delivery has not been verified. Hosted Hugging Face inference requires an available model provider and credits or provider allowance; Bedrock access requires AWS-side model enablement and credentials. No real NGO dispatch, volunteer identity, donor-specific email, authentication, or production deployment is included.
 
 ## Future AWS deployment
 

@@ -10,7 +10,7 @@ def mock_analysis(context: dict[str, object]) -> FoodAnalysis:
         is_mock=True,
         uncertainty=(
             "This is illustrative demo data, not an analysis of your photo. "
-            "Set BEDROCK_MODEL_ID to enable Amazon Bedrock image analysis."
+            "Use FOOD_AI_PROVIDER=moondream for hosted Moondream vision analysis, huggingface for hosted Qwen, or bedrock for Amazon Bedrock."
         ),
         items=[
             {

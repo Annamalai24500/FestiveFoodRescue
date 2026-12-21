@@ -131,6 +131,14 @@ def test_dynamodb_donation_queries_use_indexes_without_scanning():
     table.scan.assert_not_called()
 
 
+def test_dynamodb_donation_rows_keep_existing_repository_id_interface():
+    repo, table, _ngo_table, _client = build_repo()
+    table.get_item.return_value = {"Item": {"donation_id": "donation-a", "status": "OPEN"}}
+    assert repo.get("donation-a")["id"] == "donation-a"
+    table.query.return_value = {"Items": [{"donation_id": "donation-a", "status": "OPEN"}]}
+    assert repo.list_records()[0]["id"] == "donation-a"
+
+
 def test_dynamodb_ngo_repository_create_get_and_list():
     table = Mock()
     repo = DynamoDBNGORepository(table, table_name="NGOs")
